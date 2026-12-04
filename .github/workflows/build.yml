@@ -25,10 +25,10 @@ jobs:
           sed -i 's/compileSdk = 34/compileSdk = 35/g' "$PROJECT_DIR/app/build.gradle.kts"
           sed -i 's/targetSdk = 34/targetSdk = 35/g' "$PROJECT_DIR/app/build.gradle.kts"
 
-          # Заменяем разбитую на строки функцию updateSearchQuery в MainActivity.kt на чистую версию
-          python3 - << 'EOF'
-          import os, re
-          p = os.path.join(os.environ["PROJECT_DIR"], "app/src/main/java/com/example/officeviewer/MainActivity.kt")
+          # Исправляем функцию updateSearchQuery в MainActivity.kt
+          python3 - "$PROJECT_DIR/app/src/main/java/com/example/officeviewer/MainActivity.kt" << 'EOF'
+          import sys, re
+          p = sys.argv[1]
           with open(p, "r", encoding="utf-8") as f:
               text = f.read()
           text = re.sub(
