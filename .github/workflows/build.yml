@@ -24,6 +24,15 @@ jobs:
           fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
+          # Добавляем правила для R8, чтобы он не падал на десктопных и крипто-классах внутри Apache POI
+          cat << 'EOF' >> "$PROJECT_DIR/app/proguard-rules.pro"
+          -ignorewarnings
+          -dontwarn **
+          -keep class org.apache.poi.** { *; }
+          -keep class org.apache.xmlbeans.** { *; }
+          -keep class org.openxmlformats.** { *; }
+          EOF
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
