@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build OfficeViewer APK
 
 on:
   push:
@@ -10,8 +10,19 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Unpack ZIP project
+        run: |
+          ZIP_FILE=$(ls *.zip | head -n 1)
+          unzip -o -q "$ZIP_FILE" -d project_src
+          PROJECT_DIR=$(dirname "$(find project_src -name "settings.gradle*" | head -n 1)")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          # Автоматически обновляем SDK до Android 15 (API 35)
+          sed -i 's/compileSdk = 34/compileSdk = 35/g' "$PROJECT_DIR/app/build.gradle.kts"
+          sed -i 's/targetSdk = 34/targetSdk = 35/g' "$PROJECT_DIR/app/build.gradle.kts"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -27,13 +38,16 @@ jobs:
 
       - name: Decode Keystore (if configured)
         if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > app/release-key.jks
 
       - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: gradle assembleDebug --no-daemon
 
       - name: Build Release APK
+        working-directory: ${{ env.PROJECT_DIR }}
         env:
           KEYSTORE_FILE: release-key.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -43,17 +57,18 @@ jobs:
 
       - name: Clean up Keystore
         if: always()
+        working-directory: ${{ env.PROJECT_DIR }}
         run: rm -f app/release-key.jks
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: OfficeViewer-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
 
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
           name: OfficeViewer-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
           
