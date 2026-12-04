@@ -13,71 +13,240 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare project directory
+      - name: Prepare project and add Signature feature
         run: |
-          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1 || true)
-          if [ -n "$ZIP_FILE" ]; then
-            unzip -o -q "$ZIP_FILE" -d project_src
-            PROJECT_DIR=$(dirname "$(find project_src -name "settings.gradle*" | head -n 1)")
-          else
-            PROJECT_DIR=$(dirname "$(find . -maxdepth 2 -name "settings.gradle*" | head -n 1)")
-          fi
+          ZIP_FILE=$(ls *.zip | head -n 1)
+          unzip -o -q "$ZIP_FILE" -d project_src
+          PROJECT_DIR=$(dirname "$(find project_src -name "settings.gradle*" | head -n 1)")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
+          # 1. Фикс R8 для Release APK
+          cat << 'EOF' >> "$PROJECT_DIR/app/proguard-rules.pro"
+          -ignorewarnings
+          -dontwarn **
+          -keep class org.apache.poi.** { *; }
+          -keep class org.apache.xmlbeans.** { *; }
+          -keep class org.openxmlformats.** { *; }
+          -keep class com.fasterxml.aalto.** { *; }
+          EOF
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
+          # 2. Создаем холст для рисования подписи (SignaturePadView.kt)
+          cat << 'EOF' > "$PROJECT_DIR/app/src/main/java/com/example/officeviewer/SignaturePadView.kt"
+          package com.example.officeviewer
 
-      - name: Prepare Signing Keystore
-        working-directory: ${{ env.PROJECT_DIR }}
-        env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 --decode > app/release-key.jks
-          else
-            keytool -genkeypair -v -keystore app/release-key.jks \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -alias officekey -storepass android123 -keypass android123 \
-              -dname "CN=OfficeViewer, OU=Mobile, O=App, L=City, S=State, C=RU"
-            echo "KEYSTORE_PASSWORD=android123" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=officekey" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=android123" >> "$GITHUB_ENV"
-          fi
+          import android.content.Context
+          import android.graphics.*
+          import android.util.AttributeSet
+          import android.view.MotionEvent
+          import android.view.View
 
-      - name: Build Debug & Release APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        env:
-          KEYSTORE_FILE: release-key.jks
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || env.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS || env.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || env.KEY_PASSWORD }}
-        run: gradle assembleDebug assembleRelease --no-daemon
+          class SignaturePadView @JvmOverloads constructor(
+              context: Context, attrs: AttributeSet? = null
+          ) : View(context, attrs) {
 
-      - name: Clean up Keystore
-        if: always()
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: rm -f app/release-key.jks
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.parseColor("#0D47A1") // Синие чернила по умолчанию
+                  style = Paint.Style.STROKE
+                  strokeJoin = Paint.Join.ROUND
+                  strokeCap = Paint.Cap.ROUND
+                  strokeWidth = 8f
+              }
 
-      - name: Upload Debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: OfficeViewer-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+              private val path = Path()
+              private var lastX = 0f
+              private var lastY = 0f
+              var hasSignature = false
+                  private set
 
-      - name: Upload Release APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: OfficeViewer-release-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
-          
+              fun setInkColor(color: Int) {
+                  paint.color = color
+                  invalidate()
+              }
+
+              fun clear() {
+                  path.reset()
+                  hasSignature = false
+                  invalidate()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  canvas.drawPath(path, paint)
+              }
+
+              override fun onTouchEvent(event: MotionEvent): Boolean {
+                  val x = event.x
+                  val y = event.y
+                  when (event.action) {
+                      MotionEvent.ACTION_DOWN -> {
+                          path.moveTo(x, y)
+                          lastX = x
+                          lastY = y
+                          hasSignature = true
+                          return true
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          val midX = (lastX + x) / 2f
+                          val midY = (lastY + y) / 2f
+                          path.quadTo(lastX, lastY, midX, midY)
+                          lastX = x
+                          lastY = y
+                          invalidate()
+                          return true
+                      }
+                      MotionEvent.ACTION_UP -> {
+                          path.lineTo(x, y)
+                          invalidate()
+                          return true
+                      }
+                  }
+                  return super.onTouchEvent(event)
+              }
+
+              fun getCroppedBitmap(): Bitmap? {
+                  if (!hasSignature || width <= 0 || height <= 0) return null
+                  val fullBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                  val canvas = Canvas(fullBitmap)
+                  canvas.drawColor(Color.TRANSPARENT)
+                  canvas.drawPath(path, paint)
+
+                  val bounds = RectF()
+                  path.computeBounds(bounds, true)
+                  val pad = 20
+                  val left = (bounds.left.toInt() - pad).coerceAtLeast(0)
+                  val top = (bounds.top.toInt() - pad).coerceAtLeast(0)
+                  val right = (bounds.right.toInt() + pad).coerceAtMost(width)
+                  val bottom = (bounds.bottom.toInt() + pad).coerceAtMost(height)
+
+                  val w = (right - left).coerceAtLeast(10)
+                  val h = (bottom - top).coerceAtLeast(10)
+                  return Bitmap.createBitmap(fullBitmap, left, top, w, h)
+              }
+          }
+          EOF
+
+          # 3. Создаем диалог создания и загрузки сохраненной подписи (SignatureDialogFragment.kt)
+          cat << 'EOF' > "$PROJECT_DIR/app/src/main/java/com/example/officeviewer/SignatureDialogFragment.kt"
+          package com.example.officeviewer
+
+          import android.app.Dialog
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AlertDialog
+          import androidx.fragment.app.DialogFragment
+          import java.io.File
+          import java.io.FileOutputStream
+
+          class SignatureDialogFragment(
+              private val onSignatureReady: (Bitmap) -> Unit
+          ) : DialogFragment() {
+
+              override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
+                  val ctx = requireContext()
+                  val savedFile = File(ctx.filesDir, "saved_signature.png")
+
+                  val root = LinearLayout(ctx).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(36, 28, 36, 24)
+                  }
+
+                  val title = TextView(ctx).apply {
+                      text = "Нарисуйте подпись пальцем"
+                      textSize = 18f
+                      setPadding(0, 0, 0, 16)
+                  }
+                  root.addView(title)
+
+                  // Панель выбора цвета чернил
+                  val colorRow = LinearLayout(ctx).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(0, 0, 0, 16)
+                  }
+
+                  val padView = SignaturePadView(ctx).apply {
+                      layoutParams = LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, 460
+                      )
+                      background = GradientDrawable().apply {
+                          setColor(Color.parseColor("#FAFAFA"))
+                          setStroke(3, Color.parseColor("#BDBDBD"))
+                          cornerRadius = 16f
+                      }
+                  }
+
+                  fun makeColorBtn(label: String, hex: String): Button {
+                      return Button(ctx).apply {
+                          text = label
+                          textSize = 12f
+                          setTextColor(Color.parseColor(hex))
+                          setOnClickListener { padView.setInkColor(Color.parseColor(hex)) }
+                      }
+                  }
+                  colorRow.addView(makeColorBtn("Синий", "#0D47A1"))
+                  colorRow.addView(makeColorBtn("Чёрный", "#111111"))
+                  colorRow.addView(makeColorBtn("Красный", "#B71C1C"))
+                  root.addView(colorRow)
+                  root.addView(padView)
+
+                  // Кнопки управления
+                  val btnRow = LinearLayout(ctx).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.END
+                      setPadding(0, 20, 0, 0)
+                  }
+
+                  val btnClear = Button(ctx).apply {
+                      text = "Очистить"
+                      setOnClickListener { padView.clear() }
+                  }
+                  btnRow.addView(btnClear)
+
+                  if (savedFile.exists()) {
+                      val btnLoadSaved = Button(ctx).apply {
+                          text = "Сохранённая"
+                          setOnClickListener {
+                              BitmapFactory.decodeFile(savedFile.absolutePath)?.let { bmp ->
+                                  onSignatureReady(bmp)
+                                  dismiss()
+                              }
+                          }
+                      }
+                      btnRow.addView(btnLoadSaved)
+                  }
+
+                  val btnApply = Button(ctx).apply {
+                      text = "Вставить"
+                      setOnClickListener {
+                          val bmp = padView.getCroppedBitmap()
+                          if (bmp == null) {
+                              Toast.makeText(ctx, "Сначала нарисуйте подпись", Toast.LENGTH_SHORT).show()
+                              return@setOnClickListener
+                          }
+                          // Сохраняем подпись в память приложения для повторного использования
+                          FileOutputStream(savedFile).use { out ->
+                              bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                          }
+                          onSignatureReady(bmp)
+                          dismiss()
+                      }
+                  }
+                  btnRow.addView(btnApply)
+                  root.addView(btnRow)
+
+                  return AlertDialog.Builder(ctx)
+                      .setView(root)
+                      .create()
+              }
+          }
+          EOF
+
